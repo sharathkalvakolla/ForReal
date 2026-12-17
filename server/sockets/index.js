@@ -4,6 +4,9 @@ const logger = require('../utils/logger');
 const config = require('../config/config');
 const { corsOriginCallback } = require('../utils/origins');
 const Conversation = require('../models/Conversation');
+const Debate = require('../models/Debate');
+const { canAccessDebate } = require('../utils/debateAccess');
+
 
 let io;
 
@@ -32,14 +35,35 @@ const initSocket = (server) => {
       return next(new Error('Authentication error: Invalid token'));
     }
   });
-
   io.on('connection', (socket) => {
-    // Each socket joins only its own private room, derived from the verified
-    // token. Clients can no longer subscribe to another user's events.
+    // Each socket joins only its own private room.
     socket.join(userRoom(socket.userId));
 
-    socket.on('join_debate', (debateId) => {
-      if (isId(debateId)) socket.join(`debate_${debateId}`);
+    // Allow debate room access only when the user is authorized.
+    socket.on('join_debate', async (debateId, acknowledge) => {
+      const respond = (result) => {
+        if (typeof acknowledge === 'function') acknowledge(result);
+      };
+
+      if (!isId(debateId)) {
+        return respond({ joined: false });
+      }
+
+      try {
+        const debate = await Debate.findById(debateId)
+          .select('visibility creator')
+          .lean();
+
+        if (!canAccessDebate(debate, socket.userId)) {
+          return respond({ joined: false });
+        }
+
+        await socket.join(`debate_${debateId}`);
+        return respond({ joined: true });
+      } catch (error) {
+        logger.warn(`join_debate failed: ${error.message}`);
+        return respond({ joined: false });
+      }
     });
 
     socket.on('leave_debate', (debateId) => {
@@ -48,20 +72,27 @@ const initSocket = (server) => {
 
     socket.on('debate_typing', ({ debateId, username } = {}) => {
       if (isId(debateId) && socket.rooms.has(`debate_${debateId}`)) {
-        socket.to(`debate_${debateId}`).emit('debate_typing', { username: String(username || '').slice(0, 30) });
+        socket.to(`debate_${debateId}`).emit('debate_typing', {
+          username: String(username || '').slice(0, 30),
+        });
       }
     });
 
     socket.on('debate_stop_typing', ({ debateId, username } = {}) => {
       if (isId(debateId) && socket.rooms.has(`debate_${debateId}`)) {
-        socket.to(`debate_${debateId}`).emit('debate_stop_typing', { username: String(username || '').slice(0, 30) });
+        socket.to(`debate_${debateId}`).emit('debate_stop_typing', {
+          username: String(username || '').slice(0, 30),
+        });
       }
     });
 
     socket.on('join_conversation', async (conversationId) => {
       if (!isId(conversationId)) return;
       try {
-        const isMember = await Conversation.exists({ _id: conversationId, participants: socket.userId });
+        const isMember = await Conversation.exists({
+          _id: conversationId,
+          participants: socket.userId,
+        });
         if (isMember) socket.join(`conv_${conversationId}`);
       } catch (error) {
         logger.warn(`join_conversation failed: ${error.message}`);
@@ -74,16 +105,23 @@ const initSocket = (server) => {
 
     socket.on('typing', ({ conversationId } = {}) => {
       if (isId(conversationId) && socket.rooms.has(`conv_${conversationId}`)) {
-        socket.to(`conv_${conversationId}`).emit('typing', { conversationId, userId: socket.userId });
+        socket.to(`conv_${conversationId}`).emit('typing', {
+          conversationId,
+          userId: socket.userId,
+        });
       }
     });
 
     socket.on('stop_typing', ({ conversationId } = {}) => {
       if (isId(conversationId) && socket.rooms.has(`conv_${conversationId}`)) {
-        socket.to(`conv_${conversationId}`).emit('stop_typing', { conversationId, userId: socket.userId });
+        socket.to(`conv_${conversationId}`).emit('stop_typing', {
+          conversationId,
+          userId: socket.userId,
+        });
       }
     });
   });
+
 
   return io;
 };

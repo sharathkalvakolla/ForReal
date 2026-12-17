@@ -290,6 +290,76 @@ describe('debates', () => {
     assert.equal(view.body.data.aiAnalysis, undefined, 'placeholder AI fields are not exposed');
   });
 
+  test('anonymous debates hide creator identity but preserve creator permissions', async () => {
+    const Debate = require('../models/Debate');
+
+    const anonymousDebate = await Debate.create({
+      creator: hank.id,
+      title: 'Should online discussions protect identity?',
+      description: 'Anonymous participation can encourage people to speak freely.',
+      category: 'Technology',
+      options: [
+        { label: 'Protect identity', votes: 0 },
+        { label: 'Show identity', votes: 0 },
+      ],
+      duration: 1440,
+      visibility: 'anonymous',
+      lifecycle: {
+        startedAt: new Date(),
+        endsAt: new Date(Date.now() + 1440 * 60000),
+      },
+      timeline: [{
+        type: 'CREATED',
+        title: 'Debate opened',
+        description: 'hank opened the floor.',
+      }],
+    });
+
+    const outsiderView = await request(app)
+      .get(`/api/debates/${anonymousDebate._id}`)
+      .set(auth(ivy.token));
+
+    assert.equal(outsiderView.status, 200);
+    assert.equal(outsiderView.body.data.creator, null);
+    assert.equal(outsiderView.body.data.isCreator, false);
+    assert.doesNotMatch(JSON.stringify(outsiderView.body.data.timeline), /hank/, 'timeline does not name the creator');
+
+    const creatorView = await request(app)
+      .get(`/api/debates/${anonymousDebate._id}`)
+      .set(auth(hank.token));
+
+    assert.equal(creatorView.status, 200);
+    assert.equal(creatorView.body.data.creator, null);
+    assert.equal(creatorView.body.data.isCreator, true);
+
+    const publicList = await request(app).get('/api/debates');
+
+    const listedAnonymous = publicList.body.data.debates.find(
+      (item) => item._id === String(anonymousDebate._id)
+    );
+
+    assert.ok(listedAnonymous);
+    assert.equal(listedAnonymous.creator, null);
+
+    const profileList = await request(app)
+      .get('/api/debates')
+      .query({ username: 'hank' });
+
+    assert.equal(profileList.status, 200);
+    const profileAnonymous = profileList.body.data.debates.find(
+      (item) => item._id === String(anonymousDebate._id)
+    );
+
+    assert.equal(profileAnonymous, undefined);
+
+    const unknownUser = await request(app)
+      .get('/api/debates')
+      .query({ username: 'nobody_here' });
+
+    assert.equal(unknownUser.status, 200);
+    assert.deepEqual(unknownUser.body.data.debates, []);
+  });
+
   test('arguments require evidence here, sanitize links, support replies and endorsements', async () => {
     const [hide] = debate.options;
 

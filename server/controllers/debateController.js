@@ -9,6 +9,7 @@ const { successResponse } = require('../utils/apiResponse');
 const logger = require('../utils/logger');
 const { emitToRoom } = require('../sockets');
 const { notify } = require('../services/notificationService');
+const { canAccessDebate } = require('../utils/debateAccess');
 const { syncAllDebates, syncDebate, isOpen, OPEN_STATUSES } = require('../services/debateLifecycle');
 const { CATEGORIES, DURATIONS } = require('../config/debateOptions');
 const {
@@ -28,6 +29,26 @@ const HIDDEN_DEBATE_FIELDS = '-aiAnalysis -finalVerdict.aiVerdict -finalVerdict.
 
 const isModerator = (user) => user?.role === 'Admin' || user?.role === 'Moderator';
 const sameId = (a, b) => Boolean(a && b) && a.toString() === b.toString();
+
+// Removes everything that identifies the creator of an anonymous debate,
+// including the username stored in the "CREATED" timeline entry.
+const hideAnonymousCreator = (debate) => {
+  if (debate.visibility !== 'anonymous') return debate;
+
+  return {
+    ...debate,
+    creator: null,
+    ...(debate.timeline
+      ? {
+        timeline: debate.timeline.map((entry) =>
+          entry.type === 'CREATED'
+            ? { ...entry, description: 'A new debate was opened.' }
+            : entry
+        ),
+      }
+      : {}),
+  };
+};
 
 // Real-time payload: only the fields that change, so clients merge it into the
 // debate they already have (keeping the populated creator, description, ...).
@@ -199,22 +220,44 @@ const getDebates = async (req, res, next) => {
     const category = asString(req.query.category);
     const username = normalizeUsername(req.query.username);
 
-    const query = { visibility: 'public' };
-    if (category && CATEGORIES.includes(category)) query.category = category;
-    if (status === 'open' || status === 'live') query.status = { $in: OPEN_STATUSES };
-    if (status === 'finished') query.status = 'finished';
+    const query = { visibility: { $in: ['public', 'anonymous'] } };
+
+    if (category && CATEGORIES.includes(category)) {
+      query.category = category;
+    }
+
+    if (status === 'open' || status === 'live') {
+      query.status = { $in: OPEN_STATUSES };
+    }
+
+    if (status === 'finished') {
+      query.status = 'finished';
+    }
 
     if (username) {
       const user = await User.findOne({ username }).select('_id').lean();
+
       if (!user) {
-        return successResponse(res, 200, 'Debates fetched', { debates: [], page, pages: 0, total: 0 });
+        return successResponse(res, 200, 'Debates fetched', {
+          debates: [],
+          page,
+          pages: 0,
+          total: 0,
+        });
       }
+
       query.creator = user._id;
+      query.visibility = 'public'; // Only public debates are shown on user profiles
     }
 
     let sortQuery = { createdAt: -1 };
+
     if (sort === 'trending') {
-      sortQuery = { 'stats.participantCount': -1, 'stats.totalVotes': -1, createdAt: -1 };
+      sortQuery = {
+        'stats.participantCount': -1,
+        'stats.totalVotes': -1,
+        createdAt: -1,
+      };
     } else if (sort === 'ending_soon') {
       query.status = { $in: OPEN_STATUSES };
       sortQuery = { 'lifecycle.endsAt': 1 };
@@ -228,11 +271,12 @@ const getDebates = async (req, res, next) => {
         .limit(limit)
         .populate('creator', CREATOR_FIELDS)
         .lean(),
+
       Debate.countDocuments(query),
     ]);
 
     return successResponse(res, 200, 'Debates fetched', {
-      debates,
+      debates: debates.map(hideAnonymousCreator),
       page,
       pages: Math.ceil(total / limit),
       total,
@@ -247,24 +291,48 @@ const getDebates = async (req, res, next) => {
 // @access  Public (personalised when signed in)
 const getDebate = async (req, res, next) => {
   try {
-    if (!isObjectId(req.params.id)) throw httpError(404, 'Debate not found');
+    if (!isObjectId(req.params.id)) {
+      throw httpError(404, 'Debate not found');
+    }
 
     let debate = await Debate.findById(req.params.id)
       .select(HIDDEN_DEBATE_FIELDS)
       .populate('creator', CREATOR_FIELDS)
       .lean();
-    if (!debate) throw httpError(404, 'Debate not found');
+
+    if (!debate || !canAccessDebate(debate, req.user?._id)) {
+      throw httpError(404, 'Debate not found');
+    }
 
     debate = await syncDebate(debate);
 
+    // Work this out before the creator is hidden.
+    const isCreator = Boolean(
+      req.user &&
+      sameId(debate.creator?._id || debate.creator, req.user._id)
+    );
+
     const [vote, pulse] = await Promise.all([
-      req.user ? DebateVote.findOne({ debate: debate._id, user: req.user._id }).select('optionId').lean() : null,
+      req.user
+        ? DebateVote.findOne({
+            debate: debate._id,
+            user: req.user._id,
+          })
+            .select('optionId')
+            .lean()
+        : null,
+
       buildPulse(debate._id),
-      Debate.updateOne({ _id: debate._id }, { $inc: { 'stats.totalViews': 1 } }),
+
+      Debate.updateOne(
+        { _id: debate._id },
+        { $inc: { 'stats.totalViews': 1 } }
+      ),
     ]);
 
     return successResponse(res, 200, 'Debate fetched', {
-      ...debate,
+      ...hideAnonymousCreator(debate),
+      isCreator,
       userVote: vote?.optionId || null,
       pulse,
     });
@@ -279,14 +347,32 @@ const getDebate = async (req, res, next) => {
 const voteOnDebate = async (req, res, next) => {
   try {
     const { optionId } = req.body;
-    if (!isObjectId(req.params.id)) throw httpError(404, 'Debate not found');
-    if (!isObjectId(optionId)) throw httpError(400, 'Invalid option');
 
-    let debate = await Debate.findById(req.params.id).select('options status lifecycle duration stats creator').lean();
-    if (!debate) throw httpError(404, 'Debate not found');
+    if (!isObjectId(req.params.id)) {
+      throw httpError(404, 'Debate not found');
+    }
+
+    if (!isObjectId(optionId)) {
+      throw httpError(400, 'Invalid option');
+    }
+
+    let debate = await Debate.findById(req.params.id)
+      .select('options status lifecycle duration stats creator visibility')
+      .lean();
+
+    if (!debate || !canAccessDebate(debate, req.user?._id)) {
+      throw httpError(404, 'Debate not found');
+    }
+
     debate = await syncDebate(debate);
-    if (!isOpen(debate)) throw httpError(400, 'Voting is closed for this debate.');
-    if (!debate.options.some((opt) => sameId(opt._id, optionId))) throw httpError(400, 'Invalid option');
+
+    if (!isOpen(debate)) {
+      throw httpError(400, 'Voting is closed for this debate.');
+    }
+
+    if (!debate.options.some((opt) => sameId(opt._id, optionId))) {
+      throw httpError(400, 'Invalid option');
+    }
 
     const userId = req.user._id;
     const existing = await DebateVote.findOne({ user: userId, debate: debate._id });
@@ -349,13 +435,28 @@ const addDebateComment = async (req, res, next) => {
     if (!isObjectId(debateId)) throw httpError(404, 'Debate not found');
 
     const content = asTrimmed(req.body.content);
-    if (!content) throw httpError(400, 'Your argument cannot be empty.');
-    if (content.length > 2000) throw httpError(400, 'Arguments are limited to 2000 characters.');
 
-    let debate = await Debate.findById(debateId).select('options status lifecycle duration creator settings title stats').lean();
-    if (!debate) throw httpError(404, 'Debate not found');
+    if (!content) {
+      throw httpError(400, 'Your argument cannot be empty.');
+    }
+
+    if (content.length > 2000) {
+      throw httpError(400, 'Arguments are limited to 2000 characters.');
+    }
+
+    let debate = await Debate.findById(debateId)
+      .select('options status lifecycle duration creator settings title stats visibility')
+      .lean();
+
+    if (!debate || !canAccessDebate(debate, req.user?._id)) {
+      throw httpError(404, 'Debate not found');
+    }
+
     debate = await syncDebate(debate);
-    if (!isOpen(debate)) throw httpError(400, 'This debate is closed. The record is final.');
+
+    if (!isOpen(debate)) {
+      throw httpError(400, 'This debate is closed. The record is final.');
+    }
 
     // Resolve the parent. Replies always attach to a top-level argument so
     // threads stay one level deep.
@@ -423,15 +524,41 @@ const addDebateComment = async (req, res, next) => {
 const getDebateComments = async (req, res, next) => {
   try {
     const debateId = req.params.id;
-    if (!isObjectId(debateId)) throw httpError(404, 'Debate not found');
 
-    const limit = clampInt(req.query.limit, { fallback: 20, max: 50 });
-    const page = clampInt(req.query.page, { fallback: 1, max: 1000 });
+    if (!isObjectId(debateId)) {
+      throw httpError(404, 'Debate not found');
+    }
+
+    const debate = await Debate.findById(debateId)
+      .select('visibility creator')
+      .lean();
+
+    if (!debate || !canAccessDebate(debate, req.user?._id)) {
+      throw httpError(404, 'Debate not found');
+    }
+
+    const limit = clampInt(req.query.limit, {
+      fallback: 20,
+      max: 50,
+    });
+
+    const page = clampInt(req.query.page, {
+      fallback: 1,
+      max: 1000,
+    });
+
     const side = asString(req.query.side);
 
-    const query = { debate: debateId, parentComment: null };
-    if (side === 'neutral') query.optionId = null;
-    else if (isObjectId(side)) query.optionId = side;
+    const query = {
+      debate: debateId,
+      parentComment: null,
+    };
+
+    if (side === 'neutral') {
+      query.optionId = null;
+    } else if (isObjectId(side)) {
+      query.optionId = side;
+    }
 
     const sortQuery = req.query.sort === 'top'
       ? { 'reactionsCount.like': -1, createdAt: -1 }
@@ -445,6 +572,7 @@ const getDebateComments = async (req, res, next) => {
         .limit(limit)
         .populate('author', AUTHOR_FIELDS)
         .lean(),
+
       DebateComment.countDocuments(query),
     ]);
 
@@ -465,9 +593,36 @@ const getDebateComments = async (req, res, next) => {
 const getDebateCommentReplies = async (req, res, next) => {
   try {
     const { id: debateId, commentId } = req.params;
-    if (!isObjectId(debateId) || !isObjectId(commentId)) throw httpError(400, 'Invalid id');
 
-    const replies = await DebateComment.find({ debate: debateId, parentComment: commentId })
+    if (!isObjectId(debateId) || !isObjectId(commentId)) {
+      throw httpError(400, 'Invalid id');
+    }
+
+    // Check whether the user can access this debate
+    const debate = await Debate.findById(debateId)
+      .select('visibility creator')
+      .lean();
+
+    if (!debate || !canAccessDebate(debate, req.user?._id)) {
+      throw httpError(404, 'Debate not found');
+    }
+
+    // Verify that the parent comment belongs to this debate
+    const parentComment = await DebateComment.findOne({
+      _id: commentId,
+      debate: debateId,
+    })
+      .select('_id')
+      .lean();
+
+    if (!parentComment) {
+      throw httpError(404, 'Comment not found');
+    }
+
+    const replies = await DebateComment.find({
+      debate: debateId,
+      parentComment: commentId,
+    })
       .select('-isAiVerified -factCheckScore -credibilityWeight')
       .sort({ createdAt: 1 })
       .limit(100)
@@ -489,25 +644,55 @@ const getDebateCommentReplies = async (req, res, next) => {
 const updateDebateComment = async (req, res, next) => {
   try {
     const { id: debateId, commentId } = req.params;
-    if (!isObjectId(debateId) || !isObjectId(commentId)) throw httpError(400, 'Invalid id');
+
+    if (!isObjectId(debateId) || !isObjectId(commentId)) {
+      throw httpError(400, 'Invalid id');
+    }
 
     const content = asTrimmed(req.body.content);
-    if (!content) throw httpError(400, 'Your argument cannot be empty.');
-    if (content.length > 2000) throw httpError(400, 'Arguments are limited to 2000 characters.');
 
-    const comment = await DebateComment.findOne({ _id: commentId, debate: debateId }).select('author');
-    if (!comment) throw httpError(404, 'Argument not found');
-    if (!sameId(comment.author, req.user._id)) throw httpError(403, 'Not authorized to edit this argument');
+    if (!content) {
+      throw httpError(400, 'Your argument cannot be empty.');
+    }
 
-    const debate = await Debate.findById(debateId).select('status lifecycle duration options stats creator').lean();
-    const synced = await syncDebate(debate);
-    if (!synced || !isOpen(synced)) throw httpError(400, 'This debate is closed. The record is final.');
+    if (content.length > 2000) {
+      throw httpError(400, 'Arguments are limited to 2000 characters.');
+    }
+
+    let debate = await Debate.findById(debateId)
+      .select('status lifecycle duration options stats creator visibility')
+      .lean();
+
+    if (!debate || !canAccessDebate(debate, req.user?._id)) {
+      throw httpError(404, 'Debate not found');
+    }
+
+    debate = await syncDebate(debate);
+
+    if (!debate || !isOpen(debate)) {
+      throw httpError(400, 'This debate is closed. The record is final.');
+    }
+
+    const comment = await DebateComment.findOne({
+      _id: commentId,
+      debate: debateId,
+    }).select('author');
+
+    if (!comment) {
+      throw httpError(404, 'Argument not found');
+    }
+
+    if (!sameId(comment.author, req.user._id)) {
+      throw httpError(403, 'Not authorized to edit this argument');
+    }
 
     const updated = await DebateComment.findByIdAndUpdate(
       commentId,
       { content, isEdited: true },
       { returnDocument: 'after' }
-    ).populate('author', AUTHOR_FIELDS).lean();
+    )
+      .populate('author', AUTHOR_FIELDS)
+      .lean();
 
     return successResponse(res, 200, 'Argument updated', updated);
   } catch (error) {
@@ -521,32 +706,71 @@ const updateDebateComment = async (req, res, next) => {
 const deleteDebateComment = async (req, res, next) => {
   try {
     const { id: debateId, commentId } = req.params;
-    if (!isObjectId(debateId) || !isObjectId(commentId)) throw httpError(400, 'Invalid id');
 
-    const comment = await DebateComment.findOne({ _id: commentId, debate: debateId }).select('author parentComment');
-    if (!comment) throw httpError(404, 'Argument not found');
+    if (!isObjectId(debateId) || !isObjectId(commentId)) {
+      throw httpError(400, 'Invalid id');
+    }
 
-    const debate = await Debate.findById(debateId).select('creator').lean();
+    // Fetch debate and check access before retrieving the comment
+    const debate = await Debate.findById(debateId)
+      .select('visibility creator')
+      .lean();
+
+    const moderator = isModerator(req.user);
+
+    if (!debate || (!canAccessDebate(debate, req.user?._id) && !moderator)) {
+      throw httpError(404, 'Debate not found');
+    }
+
+    // Find the comment
+    const comment = await DebateComment.findOne({
+      _id: commentId,
+      debate: debateId,
+    }).select('author parentComment');
+
+    if (!comment) {
+      throw httpError(404, 'Argument not found');
+    }
+
+    // Preserve existing deletion permissions
     const allowed = sameId(comment.author, req.user._id)
-      || sameId(debate?.creator, req.user._id)
-      || isModerator(req.user);
-    if (!allowed) throw httpError(403, 'Not authorized to delete this argument');
+      || sameId(debate.creator, req.user._id)
+      || moderator;
 
-    const replyIds = (await DebateComment.find({ parentComment: comment._id }).select('_id').lean()).map((r) => r._id);
+    if (!allowed) {
+      throw httpError(403, 'Not authorized to delete this argument');
+    }
+
+    const replyIds = (
+      await DebateComment.find({ parentComment: comment._id })
+        .select('_id')
+        .lean()
+    ).map((r) => r._id);
+
     const removedIds = [comment._id, ...replyIds];
 
     await Promise.all([
       DebateComment.deleteMany({ _id: { $in: removedIds } }),
       ArgumentEndorsement.deleteMany({ comment: { $in: removedIds } }),
-      Debate.updateOne({ _id: debateId }, { $inc: { 'stats.totalComments': -removedIds.length } }),
+      Debate.updateOne(
+        { _id: debateId },
+        { $inc: { 'stats.totalComments': -removedIds.length } }
+      ),
       comment.parentComment && DebateComment.updateOne(
         { _id: comment.parentComment, repliesCount: { $gt: 0 } },
         { $inc: { repliesCount: -1 } }
       ),
     ]);
-    await Debate.updateOne({ _id: debateId, 'stats.totalComments': { $lt: 0 } }, { 'stats.totalComments': 0 });
 
-    return successResponse(res, 200, 'Argument deleted successfully', { id: commentId, removed: removedIds.length });
+    await Debate.updateOne(
+      { _id: debateId, 'stats.totalComments': { $lt: 0 } },
+      { 'stats.totalComments': 0 }
+    );
+
+    return successResponse(res, 200, 'Argument deleted successfully', {
+      id: commentId,
+      removed: removedIds.length,
+    });
   } catch (error) {
     return next(error);
   }
@@ -558,17 +782,47 @@ const deleteDebateComment = async (req, res, next) => {
 const endorseArgument = async (req, res, next) => {
   try {
     const { id: debateId, commentId } = req.params;
-    if (!isObjectId(debateId) || !isObjectId(commentId)) throw httpError(400, 'Invalid id');
 
-    const comment = await DebateComment.findOne({ _id: commentId, debate: debateId }).select('author');
-    if (!comment) throw httpError(404, 'Argument not found');
-    if (sameId(comment.author, req.user._id)) throw httpError(400, 'You cannot endorse your own argument.');
+    if (!isObjectId(debateId) || !isObjectId(commentId)) {
+      throw httpError(400, 'Invalid id');
+    }
 
-    const removed = await ArgumentEndorsement.findOneAndDelete({ user: req.user._id, comment: comment._id });
+    // Check debate visibility before accessing its comments
+    const debate = await Debate.findById(debateId)
+      .select('visibility creator')
+      .lean();
+
+    if (!debate || !canAccessDebate(debate, req.user?._id)) {
+      throw httpError(404, 'Debate not found');
+    }
+
+    const comment = await DebateComment.findOne({
+      _id: commentId,
+      debate: debateId,
+    }).select('author');
+
+    if (!comment) {
+      throw httpError(404, 'Argument not found');
+    }
+
+    if (sameId(comment.author, req.user._id)) {
+      throw httpError(400, 'You cannot endorse your own argument.');
+    }
+
+    const removed = await ArgumentEndorsement.findOneAndDelete({
+      user: req.user._id,
+      comment: comment._id,
+    });
+
     let isEndorsed = false;
+
     if (!removed) {
       try {
-        await ArgumentEndorsement.create({ user: req.user._id, comment: comment._id, debate: debateId });
+        await ArgumentEndorsement.create({
+          user: req.user._id,
+          comment: comment._id,
+          debate: debateId,
+        });
         isEndorsed = true;
       } catch (error) {
         if (error.code !== 11000) throw error;
@@ -577,21 +831,35 @@ const endorseArgument = async (req, res, next) => {
     }
 
     const delta = removed ? -1 : isEndorsed ? 1 : 0;
+
     const updated = await DebateComment.findByIdAndUpdate(
       comment._id,
       { $inc: { 'reactionsCount.like': delta } },
       { returnDocument: 'after' }
-    ).select('reactionsCount').lean();
+    )
+      .select('reactionsCount')
+      .lean();
 
     if (isEndorsed && !removed) {
-      notify({ recipient: comment.author, sender: req.user._id, type: 'like', entity: debateId, entityModel: 'Debate' });
+      notify({
+        recipient: comment.author,
+        sender: req.user._id,
+        type: 'like',
+        entity: debateId,
+        entityModel: 'Debate',
+      });
     }
 
-    return successResponse(res, 200, isEndorsed ? 'Argument endorsed' : 'Endorsement removed', {
-      _id: commentId,
-      endorsements: Math.max(0, updated?.reactionsCount?.like || 0),
-      isEndorsed,
-    });
+    return successResponse(
+      res,
+      200,
+      isEndorsed ? 'Argument endorsed' : 'Endorsement removed',
+      {
+        _id: commentId,
+        endorsements: Math.max(0, updated?.reactionsCount?.like || 0),
+        isEndorsed,
+      }
+    );
   } catch (error) {
     return next(error);
   }
@@ -604,17 +872,36 @@ const getUserArguments = async (req, res, next) => {
   try {
     const username = normalizeUsername(req.params.username);
     const user = await User.findOne({ username }).select('_id').lean();
-    if (!user) return successResponse(res, 200, 'Arguments fetched', { arguments: [] });
+
+    if (!user) {
+      return successResponse(res, 200, 'Arguments fetched', {
+        arguments: [],
+      });
+    }
 
     const args = await DebateComment.find({ author: user._id })
       .select('content optionId debate createdAt reactionsCount repliesCount references parentComment')
       .sort({ createdAt: -1 })
       .limit(clampInt(req.query.limit, { fallback: 20, max: 50 }))
-      .populate('debate', 'title options status')
+      .populate('debate', 'title options status visibility')
       .lean();
 
+    // Only public debates can appear in public user profiles.
+    // Anonymous debates are excluded to protect participant identities.
+    const visibleArgs = args
+      .filter((arg) => arg.debate?.visibility === 'public')
+      .map(({ debate, ...arg }) => ({
+        ...arg,
+        debate: {
+          _id: debate._id,
+          title: debate.title,
+          options: debate.options,
+          status: debate.status,
+        },
+      }));
+
     return successResponse(res, 200, 'Arguments fetched', {
-      arguments: args.filter((arg) => arg.debate), // skip arguments of deleted debates
+      arguments: visibleArgs,
     });
   } catch (error) {
     return next(error);
