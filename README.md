@@ -106,7 +106,7 @@ Browser ──HTTPS──▶ Express API ──▶ MongoDB
 **Requirements:** Node.js 20+ and a MongoDB connection string (local or Atlas).
 
 ```bash
-git clone https://github.com/shanmukha1013/ForReal.git
+git clone https://github.com/sharathkalvakolla/ForReal.git
 cd ForReal
 
 # API
@@ -120,6 +120,14 @@ cd client
 npm install
 npm run dev                 # http://localhost:5173
 ```
+
+## Live Demo
+
+- **Frontend:** https://forreal-frontend.onrender.com
+- **Backend API:** https://forreal-7s97.onrender.com
+- **Health Check:** https://forreal-7s97.onrender.com/api/health
+
+Both services are deployed on Render.
 
 ### Environment variables
 
@@ -146,12 +154,23 @@ npm run dev                 # http://localhost:5173
 
 | Where | Command | What it does |
 |---|---|---|
-| `server/` | `npm test` | 20 API integration tests against an in-memory MongoDB (auth and session rotation, injection attempts, CORS, profiles, feed, debates, lifecycle, messaging) |
-| `server/` | `npm run dev` / `npm start` | Development (nodemon) / production server |
-| `client/` | `npm run lint` | oxlint |
-| `client/` | `npm run build` | Production build |
+| `server/` | `npm test` | Runs 22 automated tests using an in-memory MongoDB. Covers authentication, session management, security, profiles, talks, debates, anonymous identity privacy, messaging and Socket.IO room authorization. |
+| `server/` | `npm run dev` | Starts the backend development server using Nodemon. |
+| `server/` | `npm start` | Starts the backend server in production mode. |
+| `client/` | `npm run lint` | Runs Oxlint to check the frontend code for linting issues. |
+| `client/` | `npm run build` | Builds the frontend for production using Vite. |
 
-CI (`.github/workflows/ci.yml`) installs both packages, audits server dependencies, runs the API tests, lints and builds the client.
+### Automated testing
+
+The backend test suite uses Node.js's built-in test runner, Supertest and MongoDB Memory Server to validate API behavior and security without requiring a separate MongoDB database.
+
+Socket.IO integration tests use `socket.io-client` to verify authenticated connections, debate-room access permissions and protection against unauthorized private-room events.
+
+### Production build verification
+
+The frontend production build was verified successfully using Vite. All 2,337 modules were transformed and the production build completed without errors.
+
+CI (`.github/workflows/ci.yml`) installs project dependencies, audits server dependencies, runs the configured backend tests, lints the frontend and builds the client.
 
 ---
 
