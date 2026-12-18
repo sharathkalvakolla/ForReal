@@ -198,3 +198,33 @@ server/
   sockets            authenticated Socket.IO rooms
   tests              API integration tests
 ```
+
+## Screenshots and Live Demonstration
+
+**Live Application:** https://forreal-frontend.onrender.com
+
+**Backend API:** https://forreal-7s97.onrender.com
+
+**API Health Check:** https://forreal-7s97.onrender.com/api/health
+
+Screenshots of the application are available in the `docs/screenshots/` directory.
+
+## AI-Assisted Development Experience – Code0
+
+Code0 was used as an AI-assisted development tool during the development and security review of ForReal.
+
+It helped analyse the existing codebase, investigate access-control behavior, identify potential security weaknesses and guide improvements to backend authorization and testing.
+
+### Specific Code0 Tasks
+
+1. **Socket.IO Security Analysis:** Examined Socket.IO room access and investigated whether users could access rooms they were not authorized to join.
+
+2. **Debate Access-Control Review:** Analysed debate-related authorization logic to understand how private and restricted debates should be protected.
+
+3. **Backend Code Analysis:** Reviewed relevant controllers, models, routes and socket handlers to trace authorization behavior across the application.
+
+4. **Security Issue Identification:** Investigated potential unauthorized private-room access and identified areas requiring stronger permission checks.
+
+5. **Test Coverage Recommendations:** Reviewed existing security tests and identified additional scenarios for validating debate and Socket.IO access permissions.
+
+Code0 supported the investigation and provided recommendations. Implementation, debugging, integration testing and final validation were carried out as part of the development workflow.
